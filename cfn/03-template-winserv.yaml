@@ -20,6 +20,9 @@ Parameters:
   SubnetId:
     Type: AWS::EC2::Subnet::Id
     Description: Private subnet ID where the instance and (optionally) VPC endpoints will be placed
+  AmiId:
+    Type: AWS::EC2::Image::Id
+    Description: AMI ID for Windows Server 2025
   InstanceType:
     Type: String
     Default: t3.small
@@ -160,7 +163,7 @@ Resources:
     Properties:
       IamInstanceProfile: !Ref InstanceProfile
       SubnetId: !Ref SubnetId
-      ImageId: 'ami-0e0811efc08b3f2aa'
+      ImageId: !Ref AmiId
       InstanceType: !Ref InstanceType
       SecurityGroupIds: [!Ref InstanceSg]
       KeyName: !If [UseKeyPair, !Ref KeyName, !Ref "AWS::NoValue"]

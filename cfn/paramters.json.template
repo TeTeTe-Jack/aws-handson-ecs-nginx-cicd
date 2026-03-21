@@ -1,0 +1,59 @@
+{
+  "stacks": {
+    "repos": {
+      "SystemName": "demo",
+      "Environment": "prod",
+      "CodeCommitRepoName": "demo-nginx-html",
+      "CodeCommitDescription": "Angular + Nginx application source",
+      "EcrRepoName": "demo-nginx-html",
+      "EcrKeepImageCount": "3",
+      "EnableInitialImageSeed": "true",
+      "NginxSourceImage": "public.ecr.aws/nginx/nginx:1.29-alpine",
+      "InitialImageTag": "initial",
+      "SeedBuildComputeType": "BUILD_GENERAL1_SMALL",
+      "SeedBuildImage": "aws/codebuild/amazonlinux-x86_64-standard:5.0",
+      "SeedTimeoutSeconds": "840"
+    },
+    "service": {
+      "SystemName": "demo",
+      "Environment": "prod",
+      "VpcCidr": "10.0.0.0/16",
+      "PrivateSubnet1Cidr": "10.0.10.0/24",
+      "PrivateSubnet2Cidr": "10.0.11.0/24",
+      "ContainerPort": "80",
+      "DesiredCount": "2",
+      "TaskCpu": "256",
+      "TaskMemory": "512",
+      "HealthCheckPath": "/healthz",
+      "AcmCertificateArn": "arn:aws:acm:ap-northeast-1:ACCOUNT_ID:certificate/REPLACE_WITH_YOUR_CERT_ARN",
+      "AlbSslPolicy": "ELBSecurityPolicy-TLS13-1-2-Res-2021-06",
+      "PrivateHostedZoneName": "internal.demo.local",
+      "DnsRecordName": "app"
+    },
+    "pipeline": {
+      "SystemName": "demo",
+      "Environment": "prod",
+      "CodeCommitRepoName": "demo-nginx-html",
+      "CodeCommitBranch": "master",
+      "BuildComputeType": "BUILD_GENERAL1_SMALL",
+      "BuildImage": "aws/codebuild/amazonlinux-x86_64-standard:5.0",
+      "EcrRepoName": "demo-nginx-html",
+      "ContainerName": "app",
+      "ContainerPort": "80",
+      "TaskCpu": "256",
+      "TaskMemory": "512",
+      "DeploymentConfigName": "CodeDeployDefault.ECSAllAtOnce",
+      "DeploymentReadyWaitMinutes": "0",
+      "TerminationWaitMinutes": "5",
+      "ArtifactBucketName": ""
+    },
+    "winserv": {
+      "SystemName": "demo",
+      "Environment": "prod",
+      "InstanceType": "t3.small",
+      "VolumeSizeGiB": "30",
+      "KeyName": "REPLACE_KeyName",
+      "CreateSsmEndpoints": "true"
+    }
+  }
+}

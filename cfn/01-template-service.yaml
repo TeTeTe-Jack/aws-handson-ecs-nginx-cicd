@@ -175,6 +175,8 @@ Resources:
       PrivateDnsEnabled: true
       SubnetIds: [!Ref PrivateSubnet1, !Ref PrivateSubnet2]
       SecurityGroupIds: [!Ref VpceSg]
+      Tags:
+        - { Key: Name, Value: !Sub '${SystemName}-${Environment}-vpce-ecr-api' }
 
   VpceEcrDkr:
     Type: AWS::EC2::VPCEndpoint
@@ -185,6 +187,8 @@ Resources:
       PrivateDnsEnabled: true
       SubnetIds: [!Ref PrivateSubnet1, !Ref PrivateSubnet2]
       SecurityGroupIds: [!Ref VpceSg]
+      Tags:
+        - { Key: Name, Value: !Sub '${SystemName}-${Environment}-vpce-ecr-dkr' }
 
   VpceLogs:
     Type: AWS::EC2::VPCEndpoint
@@ -195,6 +199,8 @@ Resources:
       PrivateDnsEnabled: true
       SubnetIds: [!Ref PrivateSubnet1, !Ref PrivateSubnet2]
       SecurityGroupIds: [!Ref VpceSg]
+      Tags:
+        - { Key: Name, Value: !Sub '${SystemName}-${Environment}-vpce-logs' }
 
   VpceS3Gateway:
     Type: AWS::EC2::VPCEndpoint
@@ -203,6 +209,8 @@ Resources:
       ServiceName: !Sub 'com.amazonaws.${AWS::Region}.s3'
       VpcEndpointType: Gateway
       RouteTableIds: [!Ref RtPrivate1, !Ref RtPrivate2]
+      Tags:
+        - { Key: Name, Value: !Sub '${SystemName}-${Environment}-vpce-s3' }
 
   # ------------------- ALB / Listeners / Target Groups -------------------
   ALB:
@@ -226,6 +234,9 @@ Resources:
 
   Listener443:
     Type: AWS::ElasticLoadBalancingV2::Listener
+    DependsOn:
+      - TgBlue
+      - TgGreen
     Properties:
       LoadBalancerArn: !Ref ALB
       Port: 443
@@ -235,6 +246,7 @@ Resources:
       DefaultActions:
         - Type: forward
           TargetGroupArn: !Ref TgBlue
+
 
   TgBlue:
     Type: AWS::ElasticLoadBalancingV2::TargetGroup
@@ -326,7 +338,10 @@ Resources:
 
   EcsService:
     Type: AWS::ECS::Service
-    DependsOn: Listener443
+    DependsOn:
+      - Listener443
+      - TgBlue
+      - TgGreen
     Properties:
       ServiceName: !Sub '${SystemName}-${Environment}-svc'
       Cluster: !Ref ECSCluster
@@ -363,6 +378,15 @@ Resources:
         EvaluateTargetHealth: false
 
 Outputs:
+  VpcId:
+    Value: !Ref VPC
+    Description: VPC ID for downstream stacks
+  PrivateSubnet1Id:
+    Value: !Ref PrivateSubnet1
+    Description: Private subnet 1 ID for downstream stacks
+  PrivateSubnet2Id:
+    Value: !Ref PrivateSubnet2
+    Description: Private subnet 2 ID for downstream stacks
   PrivateFQDN:
     Value: !Sub '${DnsRecordName}.${PrivateHostedZoneName}'
     Description: Private FQDN for HTTPS access within the VPC
@@ -370,8 +394,27 @@ Outputs:
     Value: !GetAtt ALB.DNSName
     Description: Internal ALB DNS name
   ClusterName:
-    Value: !Ref ECSCluster
+    Value: !Sub '${SystemName}-${Environment}-cluster'
     Description: ECS cluster name
   ServiceName:
-    Value: !Ref EcsService
+    Value: !Sub '${SystemName}-${Environment}-svc'
     Description: ECS service name
+  # ---- Outputs consumed by the pipeline stack ----
+  Listener443Arn:
+    Value: !Ref Listener443
+    Description: ARN of the ALB HTTPS (443) production listener
+  TgBlueName:
+    Value: !GetAtt TgBlue.TargetGroupName
+    Description: Blue target group name
+  TgGreenName:
+    Value: !GetAtt TgGreen.TargetGroupName
+    Description: Green target group name
+  TaskDefinitionFamily:
+    Value: !Sub '${SystemName}-${Environment}-task'
+    Description: ECS task definition family name
+  TaskExecutionRoleArn:
+    Value: !GetAtt TaskExecutionRole.Arn
+    Description: ECS task execution role ARN
+  TaskRoleArn:
+    Value: !GetAtt TaskRole.Arn
+    Description: ECS task role ARN
