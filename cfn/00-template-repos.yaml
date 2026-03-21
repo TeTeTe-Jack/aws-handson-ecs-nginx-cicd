@@ -1,0 +1,313 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Repos Stack: Creates a CodeCommit repository and a private ECR repository.
+  Optionally seeds an initial nginx image into ECR by invoking CodeBuild once
+  on stack Create via Lambda-backed Custom Resource.
+
+Parameters:
+  SystemName:
+    Type: String
+    Default: demo
+    Description: Logical name prefix
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues: [dev, stg, prod]
+    Description: Environment name
+
+  CodeCommitRepoName:
+    Type: String
+    Default: demo-nginx-html
+    Description: CodeCommit repository name
+  CodeCommitDescription:
+    Type: String
+    Default: 'Angular + Nginx application source'
+    Description: CodeCommit repository description
+
+  EcrRepoName:
+    Type: String
+    Default: demo-nginx-html
+    Description: ECR repository name
+  EcrKeepImageCount:
+    Type: Number
+    Default: 3
+    MinValue: 1
+    Description: Number of ECR images to retain (older ones are expired)
+
+  # Initial image seed (Create-time only)
+  EnableInitialImageSeed:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Run initial image seed (CodeBuild) only on stack Create
+  NginxSourceImage:
+    Type: String
+    Default: nginx:stable
+    Description: Source image to pull and mirror into private ECR
+  InitialImageTag:
+    Type: String
+    Default: initial
+    Description: Tag to push into private ECR (e.g., initial)
+  SeedBuildComputeType:
+    Type: String
+    Default: BUILD_GENERAL1_SMALL
+    AllowedValues: [BUILD_GENERAL1_SMALL, BUILD_GENERAL1_MEDIUM, BUILD_GENERAL1_LARGE]
+    Description: Compute type for initial-seed CodeBuild
+  SeedBuildImage:
+    Type: String
+    Default: aws/codebuild/amazonlinux-x86_64-standard:5.0
+    Description: CodeBuild image for initial-seed
+  SeedTimeoutSeconds:
+    Type: Number
+    Default: 840
+    MinValue: 120
+    MaxValue: 840
+    Description: Max seconds Lambda waits for seed CodeBuild completion
+
+Conditions:
+  EnableSeed: !Equals [!Ref EnableInitialImageSeed, 'true']
+
+Resources:
+  # ------------------- CodeCommit -------------------
+  CodeCommitRepo:
+    Type: AWS::CodeCommit::Repository
+    Properties:
+      RepositoryName: !Ref CodeCommitRepoName
+      RepositoryDescription: !Ref CodeCommitDescription
+
+  # ------------------- ECR -------------------
+  EcrRepo:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Ref EcrRepoName
+      ImageScanningConfiguration: { ScanOnPush: true }
+      LifecyclePolicy:
+        LifecyclePolicyText: !Sub |
+          {
+            "rules": [
+              {
+                "rulePriority": 1,
+                "description": "keep last ${EcrKeepImageCount} images",
+                "selection": {
+                  "tagStatus": "any",
+                  "countType": "imageCountMoreThan",
+                  "countNumber": ${EcrKeepImageCount}
+                },
+                "action": { "type": "expire" }
+              }
+            ]
+          }
+
+  # ------------------- Initial image seed: CodeBuild -------------------
+  SeedBuildRole:
+    Type: AWS::IAM::Role
+    Condition: EnableSeed
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: codebuild.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: SeedBuildPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: '*'
+              - Effect: Allow
+                Action: [ecr:GetAuthorizationToken]
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:CompleteLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:InitiateLayerUpload
+                  - ecr:PutImage
+                Resource: !GetAtt EcrRepo.Arn
+
+  SeedBuildProject:
+    Type: AWS::CodeBuild::Project
+    Condition: EnableSeed
+    Properties:
+      Name: !Sub '${SystemName}-${Environment}-seed-nginx'
+      Description: Pulls nginx image and pushes into private ECR (Create-time seed)
+      ServiceRole: !GetAtt SeedBuildRole.Arn
+      Source:
+        Type: NO_SOURCE
+        BuildSpec: !Sub |
+          version: 0.2
+          phases:
+            pre_build:
+              commands:
+                - ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+                - IMAGE_REPO="${!ACCOUNT_ID}.dkr.ecr.${!AWS_DEFAULT_REGION}.amazonaws.com/${EcrRepoName}"
+                - IMAGE_URI="${!IMAGE_REPO}:${InitialImageTag}"
+                - 'echo "Target image: ${!IMAGE_URI}"'
+                - aws ecr get-login-password | docker login --username AWS --password-stdin "${!ACCOUNT_ID}.dkr.ecr.${!AWS_DEFAULT_REGION}.amazonaws.com"
+            build:
+              commands:
+                - 'echo "Build seed image from source: ${NginxSourceImage}"'
+                - |
+                  cat > Dockerfile.seed <<EOF
+                  FROM ${NginxSourceImage}
+                  RUN printf 'ok\n' > /usr/share/nginx/html/healthz
+                  EOF
+                - docker build -f Dockerfile.seed -t "${!IMAGE_URI}" .
+                - docker push "${!IMAGE_URI}"
+          artifacts:
+            files: []
+      Artifacts:
+        Type: NO_ARTIFACTS
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: !Ref SeedBuildComputeType
+        Image: !Ref SeedBuildImage
+        PrivilegedMode: true
+      TimeoutInMinutes: 15
+
+  # ------------------- Initial image seed trigger: Lambda Custom Resource -------------------
+  SeedLambdaRole:
+    Type: AWS::IAM::Role
+    Condition: EnableSeed
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: SeedLambdaPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - codebuild:StartBuild
+                  - codebuild:BatchGetBuilds
+                Resource: !GetAtt SeedBuildProject.Arn
+
+  SeedLambdaFunction:
+    Type: AWS::Lambda::Function
+    Condition: EnableSeed
+    Properties:
+      Description: Starts CodeBuild once on stack Create and waits for completion
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt SeedLambdaRole.Arn
+      Timeout: 900
+      MemorySize: 256
+      Code:
+        ZipFile: |
+          import json
+          import time
+          import urllib.request
+          import boto3
+
+          def send_response(event, context, status, data=None, reason=None, physical_resource_id=None):
+              response_body = {
+                  'Status': status,
+                  'Reason': reason or f'See CloudWatch Log Stream: {context.log_stream_name}',
+                  'PhysicalResourceId': physical_resource_id or context.log_stream_name,
+                  'StackId': event['StackId'],
+                  'RequestId': event['RequestId'],
+                  'LogicalResourceId': event['LogicalResourceId'],
+                  'Data': data or {}
+              }
+              body = json.dumps(response_body).encode('utf-8')
+              req = urllib.request.Request(
+                  event['ResponseURL'],
+                  data=body,
+                  headers={'content-type': '', 'content-length': str(len(body))},
+                  method='PUT'
+              )
+              urllib.request.urlopen(req)
+
+          def handler(event, context):
+              try:
+                  req_type = event.get('RequestType')
+                  props = event.get('ResourceProperties', {})
+                  project_name = props.get('ProjectName')
+                  timeout_seconds = int(props.get('TimeoutSeconds', '840'))
+
+                  # Create 時のみ実行（初期配備時のみ）
+                  if req_type != 'Create':
+                      send_response(
+                          event, context, 'SUCCESS',
+                          data={'Message': f'Skipped for {req_type}'},
+                          physical_resource_id=event.get('PhysicalResourceId', 'SeedEcrImage')
+                      )
+                      return
+
+                  cb = boto3.client('codebuild')
+                  build_id = cb.start_build(projectName=project_name)['build']['id']
+
+                  deadline = time.time() + timeout_seconds
+                  while time.time() < deadline:
+                      build = cb.batch_get_builds(ids=[build_id])['builds'][0]
+                      status = build.get('buildStatus')
+                      if status == 'SUCCEEDED':
+                          send_response(
+                              event, context, 'SUCCESS',
+                              data={'BuildId': build_id, 'BuildStatus': status},
+                              physical_resource_id='SeedEcrImage'
+                          )
+                          return
+                      if status in ('FAILED', 'FAULT', 'STOPPED', 'TIMED_OUT'):
+                          raise Exception(f'Build failed: {status}, id={build_id}')
+                      time.sleep(10)
+
+                  raise TimeoutError(f'Timeout waiting CodeBuild: {build_id}')
+
+              except Exception as e:
+                  send_response(
+                      event, context, 'FAILED',
+                      data={'Error': str(e)},
+                      reason=str(e),
+                      physical_resource_id=event.get('PhysicalResourceId', 'SeedEcrImage')
+                  )
+
+  SeedEcrImage:
+    Type: Custom::SeedEcrImage
+    Condition: EnableSeed
+    DependsOn:
+      - EcrRepo
+      - SeedBuildProject
+      - SeedLambdaFunction
+    Properties:
+      ServiceToken: !GetAtt SeedLambdaFunction.Arn
+      ProjectName: !Ref SeedBuildProject
+      TimeoutSeconds: !Ref SeedTimeoutSeconds
+
+Outputs:
+  CodeCommitRepoName:
+    Value: !GetAtt CodeCommitRepo.Name
+    Description: CodeCommit repository name
+  CodeCommitArn:
+    Value: !GetAtt CodeCommitRepo.Arn
+    Description: CodeCommit repository ARN
+  CodeCommitCloneUrlHttp:
+    Value: !GetAtt CodeCommitRepo.CloneUrlHttp
+    Description: CodeCommit HTTP clone URL
+  CodeCommitCloneUrlSsh:
+    Value: !GetAtt CodeCommitRepo.CloneUrlSsh
+    Description: CodeCommit SSH clone URL
+  EcrRepoName:
+    Value: !Ref EcrRepoName
+    Description: ECR repository name
+  EcrRepositoryUri:
+    Value: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${EcrRepoName}'
+    Description: ECR repository URI
+  InitialSeedImageUri:
+    Condition: EnableSeed
+    Value: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${EcrRepoName}:${InitialImageTag}'
+    Description: Initial image URI seeded by Create-time CodeBuild

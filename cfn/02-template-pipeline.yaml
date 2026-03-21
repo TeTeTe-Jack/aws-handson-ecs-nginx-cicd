@@ -1,0 +1,414 @@
+﻿AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Pipeline Stack: Source (CodeCommit) -> Build (CodeBuild: Docker push) ->
+  Deploy (CodeDeploy Blue/Green to ECS Fargate).
+  An EventBridge rule triggers the pipeline when the target branch is updated.
+
+Parameters:
+  SystemName:
+    Type: String
+    Default: demo
+    Description: Logical name prefix
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues: [dev, stg, prod]
+    Description: Environment name
+
+  # ---- Source (CodeCommit / from repos stack) ----
+  CodeCommitRepoName:
+    Type: String
+    Default: demo-nginx-html
+    Description: CodeCommit repository name (output of repos stack)
+  CodeCommitBranch:
+    Type: String
+    Default: master
+    Description: Branch whose updates trigger the pipeline
+
+  # ---- Build (CodeBuild) ----
+  BuildComputeType:
+    Type: String
+    Default: BUILD_GENERAL1_SMALL
+    AllowedValues: [BUILD_GENERAL1_SMALL, BUILD_GENERAL1_MEDIUM, BUILD_GENERAL1_LARGE]
+    Description: CodeBuild compute type
+  BuildImage:
+    Type: String
+    Default: aws/codebuild/amazonlinux-x86_64-standard:5.0
+    Description: CodeBuild runtime image
+
+  # ---- ECR (from repos stack) ----
+  EcrRepoName:
+    Type: String
+    Default: demo-nginx-html
+    Description: ECR repository name (output of repos stack)
+
+  # ---- ECS service (from service stack) ----
+  EcsClusterName:
+    Type: String
+    Description: ECS cluster name (output of service stack)
+  EcsServiceName:
+    Type: String
+    Description: ECS service name (output of service stack)
+  ContainerName:
+    Type: String
+    Default: app
+    Description: Container name in the task definition
+  ContainerPort:
+    Type: Number
+    Default: 80
+    Description: Container listening port
+  TaskDefinitionFamily:
+    Type: String
+    Description: ECS task definition family (output of service stack)
+  TaskExecutionRoleArn:
+    Type: String
+    Description: ECS task execution role ARN (output of service stack)
+  TaskRoleArn:
+    Type: String
+    Description: ECS task role ARN (output of service stack)
+  TaskCpu:
+    Type: String
+    Default: '256'
+    AllowedValues: ['256', '512', '1024', '2048', '4096']
+    Description: Fargate task CPU units (must match service stack)
+  TaskMemory:
+    Type: String
+    Default: '512'
+    AllowedValues: ['512', '1024', '2048', '3072', '4096', '5120', '6144', '7168', '8192']
+    Description: Fargate task memory MiB (must match service stack)
+
+  # ---- ALB / Target Groups (from service stack) ----
+  AlbListenerArn:
+    Type: String
+    Description: ARN of the ALB production listener (output of service stack)
+  TgBlueName:
+    Type: String
+    Description: Blue target group name (output of service stack)
+  TgGreenName:
+    Type: String
+    Description: Green target group name (output of service stack)
+
+  # ---- CodeDeploy Blue/Green settings ----
+  DeploymentConfigName:
+    Type: String
+    Default: CodeDeployDefault.ECSAllAtOnce
+    AllowedValues:
+      - CodeDeployDefault.ECSAllAtOnce
+      - CodeDeployDefault.ECSLinear10PercentEvery1Minutes
+      - CodeDeployDefault.ECSLinear10PercentEvery3Minutes
+      - CodeDeployDefault.ECSCanary10Percent5Minutes
+      - CodeDeployDefault.ECSCanary10Percent15Minutes
+    Description: CodeDeploy deployment config (traffic-shift strategy)
+  DeploymentReadyWaitMinutes:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 2880
+    Description: Minutes to wait before rerouting traffic (0 = immediate)
+  TerminationWaitMinutes:
+    Type: Number
+    Default: 5
+    MinValue: 0
+    MaxValue: 2880
+    Description: Minutes to keep original (Blue) tasks after successful deployment
+
+  # ---- Artifact bucket ----
+  ArtifactBucketName:
+    Type: String
+    Default: ''
+    Description: Existing S3 bucket for pipeline artifacts. Leave blank to create one.
+
+Conditions:
+  CreateArtifactBucket: !Equals [!Ref ArtifactBucketName, '']
+
+Resources:
+  # ------------------- S3 Artifact Bucket -------------------
+  ArtifactBucket:
+    Type: AWS::S3::Bucket
+    Condition: CreateArtifactBucket
+    Properties:
+      BucketName: !Sub '${SystemName}-${Environment}-${AWS::AccountId}-${AWS::Region}-artifacts'
+      VersioningConfiguration: { Status: Enabled }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+
+  # ------------------- CodeBuild -------------------
+  CodeBuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${SystemName}-${Environment}-codebuild-role'
+      Description: CodeBuild service role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: codebuild.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: BuildPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ecr:GetAuthorizationToken
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:CompleteLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:InitiateLayerUpload
+                  - ecr:PutImage
+                  - ecr:BatchGetImage
+                Resource: '*'
+              - Effect: Allow
+                Action: [s3:PutObject, s3:GetObject, s3:GetObjectVersion, s3:ListBucket]
+                Resource: '*'
+              - Effect: Allow
+                Action: [ssm:GetParameter*, secretsmanager:GetSecretValue]
+                Resource: '*'
+
+  BuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub '${SystemName}-${Environment}-build'
+      Description: Builds Angular app, builds/pushes Docker image to ECR, and emits imageDetail/taskdef/appspec artifacts
+      ServiceRole: !GetAtt CodeBuildRole.Arn
+      Artifacts: { Type: CODEPIPELINE }
+      Environment:
+        ComputeType: !Ref BuildComputeType
+        Image: !Ref BuildImage
+        Type: LINUX_CONTAINER
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - { Name: ECR_REPO,                Value: !Ref EcrRepoName }
+          - { Name: CONTAINER_NAME,          Value: !Ref ContainerName }
+          - { Name: CONTAINER_PORT,          Value: !Sub '${ContainerPort}' }
+          - { Name: SYSTEM_NAME,             Value: !Ref SystemName }
+          - { Name: ENVIRONMENT,             Value: !Ref Environment }
+          - { Name: TASK_DEFINITION_FAMILY,  Value: !Ref TaskDefinitionFamily }
+          - { Name: TASK_EXECUTION_ROLE_ARN, Value: !Ref TaskExecutionRoleArn }
+          - { Name: TASK_ROLE_ARN,           Value: !Ref TaskRoleArn }
+          - { Name: TASK_CPU,                Value: !Ref TaskCpu }
+          - { Name: TASK_MEMORY,             Value: !Ref TaskMemory }
+      Source:
+        Type: CODEPIPELINE
+      Cache:
+        Type: LOCAL
+        Modes: [LOCAL_SOURCE_CACHE, LOCAL_DOCKER_LAYER_CACHE]
+
+  # ------------------- CodeDeploy -------------------
+  CodeDeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${SystemName}-${Environment}-codedeploy-role'
+      Description: CodeDeploy service role for ECS Blue/Green deployments
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: codedeploy.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AWSCodeDeployRoleForECS
+
+  CodeDeployApplication:
+    Type: AWS::CodeDeploy::Application
+    Properties:
+      ApplicationName: !Sub '${SystemName}-${Environment}-app'
+      ComputePlatform: ECS
+
+  CodeDeployDeploymentGroup:
+    Type: AWS::CodeDeploy::DeploymentGroup
+    Properties:
+      ApplicationName: !Ref CodeDeployApplication
+      DeploymentGroupName: !Sub '${SystemName}-${Environment}-dg'
+      ServiceRoleArn: !GetAtt CodeDeployRole.Arn
+      DeploymentConfigName: !Ref DeploymentConfigName
+      DeploymentStyle:
+        DeploymentOption: WITH_TRAFFIC_CONTROL
+        DeploymentType: BLUE_GREEN
+      BlueGreenDeploymentConfiguration:
+        DeploymentReadyOption:
+          ActionOnTimeout: CONTINUE_DEPLOYMENT
+          WaitTimeInMinutes: !Ref DeploymentReadyWaitMinutes
+        TerminateBlueInstancesOnDeploymentSuccess:
+          Action: TERMINATE
+          TerminationWaitTimeInMinutes: !Ref TerminationWaitMinutes
+      ECSServices:
+        - ClusterName: !Ref EcsClusterName
+          ServiceName: !Ref EcsServiceName
+      LoadBalancerInfo:
+        TargetGroupPairInfoList:
+          - ProdTrafficRoute:
+              ListenerArns: [!Ref AlbListenerArn]
+            TargetGroups:
+              - Name: !Ref TgBlueName
+              - Name: !Ref TgGreenName
+
+  # ------------------- CodePipeline -------------------
+  PipelineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${SystemName}-${Environment}-codepipeline-role'
+      Description: CodePipeline service role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: codepipeline.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: PipelinePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:PutObject, s3:GetObject, s3:GetObjectVersion, s3:ListBucket]
+                Resource: '*'
+              - Effect: Allow
+                Action: [codebuild:StartBuild, codebuild:BatchGetBuilds]
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - codedeploy:CreateDeployment
+                  - codedeploy:GetApplication
+                  - codedeploy:GetApplicationRevision
+                  - codedeploy:GetDeployment
+                  - codedeploy:GetDeploymentConfig
+                  - codedeploy:RegisterApplicationRevision
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ecs:RegisterTaskDefinition
+                  - ecs:DescribeTaskDefinition
+                Resource: '*'
+              - Effect: Allow
+                Action: [iam:PassRole]
+                Resource:
+                  - !Ref TaskExecutionRoleArn
+                  - !Ref TaskRoleArn
+              - Effect: Allow
+                Action:
+                  - codecommit:GetBranch
+                  - codecommit:GetCommit
+                  - codecommit:UploadArchive
+                  - codecommit:GetUploadArchiveStatus
+                  - codecommit:CancelUploadArchive
+                Resource: !Sub 'arn:aws:codecommit:${AWS::Region}:${AWS::AccountId}:${CodeCommitRepoName}'
+
+  Pipeline:
+    Type: AWS::CodePipeline::Pipeline
+    Properties:
+      Name: !Sub '${SystemName}-${Environment}-pipeline'
+      RoleArn: !GetAtt PipelineRole.Arn
+      ArtifactStore:
+        Type: S3
+        Location: !If [CreateArtifactBucket, !Ref ArtifactBucket, !Ref ArtifactBucketName]
+      RestartExecutionOnUpdate: true
+      Stages:
+        - Name: Source
+          Actions:
+            - Name: CodeCommit
+              ActionTypeId:
+                Category: Source
+                Owner: AWS
+                Provider: CodeCommit
+                Version: '1'
+              Configuration:
+                RepositoryName: !Ref CodeCommitRepoName
+                BranchName: !Ref CodeCommitBranch
+                PollForSourceChanges: false   # triggered by EventBridge rule below
+              OutputArtifacts: [{ Name: SourceOut }]
+
+        - Name: Build
+          Actions:
+            - Name: DockerBuildPush
+              ActionTypeId:
+                Category: Build
+                Owner: AWS
+                Provider: CodeBuild
+                Version: '1'
+              Configuration:
+                ProjectName: !Ref BuildProject
+              InputArtifacts: [{ Name: SourceOut }]
+              OutputArtifacts: [{ Name: BuildOut }]
+
+        - Name: Deploy
+          Actions:
+            - Name: BlueGreenDeploy
+              ActionTypeId:
+                Category: Deploy
+                Owner: AWS
+                Provider: CodeDeployToECS
+                Version: '1'
+              Configuration:
+                ApplicationName: !Ref CodeDeployApplication
+                DeploymentGroupName: !Ref CodeDeployDeploymentGroup
+                # taskdef.json  : task definition template with <IMAGE1_NAME> placeholder
+                TaskDefinitionTemplateArtifact: BuildOut
+                TaskDefinitionTemplatePath: taskdef.json
+                # appspec.yaml  : CodeDeploy AppSpec with <TASK_DEFINITION> placeholder
+                AppSpecTemplateArtifact: BuildOut
+                AppSpecTemplatePath: appspec.yaml
+                # imageDetail.json : {"ImageURI":"..."} produced by buildspec
+                Image1ArtifactName: BuildOut
+                Image1ContainerName: IMAGE1_NAME
+              InputArtifacts: [{ Name: BuildOut }]
+
+  # ------------------- EventBridge: trigger pipeline on CodeCommit push -------------------
+  PipelineTriggerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${SystemName}-${Environment}-pipeline-trigger-role'
+      Description: EventBridge role to start the CodePipeline on CodeCommit push
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StartPipelinePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: codepipeline:StartPipelineExecution
+                Resource: !Sub 'arn:aws:codepipeline:${AWS::Region}:${AWS::AccountId}:${SystemName}-${Environment}-pipeline'
+
+  PipelineTriggerRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${SystemName}-${Environment}-codecommit-trigger'
+      Description: !Sub 'Trigger ${SystemName}-${Environment}-pipeline on push to ${CodeCommitBranch}'
+      EventPattern:
+        source: [aws.codecommit]
+        detail-type: ['CodeCommit Repository State Change']
+        resources:
+          - !Sub 'arn:aws:codecommit:${AWS::Region}:${AWS::AccountId}:${CodeCommitRepoName}'
+        detail:
+          event: [referenceCreated, referenceUpdated]
+          referenceType: [branch]
+          referenceName: [!Ref CodeCommitBranch]
+      State: ENABLED
+      Targets:
+        - Id: PipelineTarget
+          Arn: !Sub 'arn:aws:codepipeline:${AWS::Region}:${AWS::AccountId}:${SystemName}-${Environment}-pipeline'
+          RoleArn: !GetAtt PipelineTriggerRole.Arn
+
+Outputs:
+  PipelineName:
+    Value: !Ref Pipeline
+    Description: CodePipeline name
+  CodeDeployApplicationName:
+    Value: !Ref CodeDeployApplication
+    Description: CodeDeploy application name
+  CodeDeployDeploymentGroupName:
+    Value: !Ref CodeDeployDeploymentGroup
+    Description: CodeDeploy deployment group name
+  ArtifactBucketActual:
+    Value: !If [CreateArtifactBucket, !Ref ArtifactBucket, !Ref ArtifactBucketName]
+    Description: Name of the artifact bucket in use
